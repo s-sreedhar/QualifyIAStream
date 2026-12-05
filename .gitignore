@@ -101,3 +101,6 @@ htmlcov/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Local record of finished uploads (per computer)
+recording-uploader/completed.json
