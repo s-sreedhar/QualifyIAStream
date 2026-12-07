@@ -386,6 +386,30 @@ def _fmt_vtt_ts(seconds: float) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}.{ms:03d}"
 
 
+MAX_CUE_CHARS = 84   # two subtitle lines
+MAX_CUE_SECONDS = 6.0
+
+
+def split_segment_into_cues(seg):
+    """Split one Whisper segment into short cues using its word timestamps."""
+    words = [w for w in (getattr(seg, "words", None) or []) if (w.word or "").strip()]
+    if not words:
+        return [(seg.start, seg.end, seg.text or "")]
+    out, cur, cur_start, cur_end = [], "", None, 0.0
+    for w in words:
+        token = w.word.strip()
+        if cur and (len(cur) + 1 + len(token) > MAX_CUE_CHARS or (w.end - cur_start) > MAX_CUE_SECONDS):
+            out.append((cur_start, cur_end, cur))
+            cur, cur_start = "", None
+        if cur_start is None:
+            cur_start = w.start
+        cur = f"{cur} {token}".strip()
+        cur_end = w.end
+    if cur:
+        out.append((cur_start, cur_end, cur))
+    return out
+
+
 def build_captions_vtt(src: Path, work: Path, args) -> tuple[str, str] | None:
     """Load explicit --captions file or generate WebVTT locally using faster-whisper if installed."""
     if args.captions:
@@ -414,25 +438,51 @@ def build_captions_vtt(src: Path, work: Path, args) -> tuple[str, str] | None:
         return None
 
     try:
-        model = WhisperModel(args.caption_model, device="auto", compute_type="int8")
+        model_name = str(args.caption_model)
         lang = None if str(args.caption_lang).lower() == "auto" else args.caption_lang
-        segments, info = model.transcribe(
-            str(wav),
+        # English-only models are clearly more accurate on English lectures.
+        if lang == "en" and model_name in ("tiny", "base", "small", "medium"):
+            model_name += ".en"
+        log(f"Transcribing with {model_name} (this takes a while for a long class)...")
+        model = WhisperModel(model_name, device="auto", compute_type="int8")
+        options = dict(
             language=lang,
+            beam_size=5,
+            temperature=[0.0, 0.2, 0.4],
+            word_timestamps=True,
             vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 350},
-            initial_prompt="Indian UPSC civil services lecture in English, Hinglish, and Indian terminology.",
+            vad_parameters={"min_silence_duration_ms": 500, "speech_pad_ms": 200},
+            # Previous text as context keeps terms consistent; the thresholds stop the repeated-line loops it can cause.
+            condition_on_previous_text=True,
+            compression_ratio_threshold=2.4,
+            log_prob_threshold=-1.0,
+            no_speech_threshold=0.6,
+            hallucination_silence_threshold=2.0,
+            initial_prompt="UPSC Civil Services IAS lecture in Indian English. Topics: Polity, Constitution, Article, "
+                           "Parliament, Economy, Geography, History, Prelims, Mains, Current Affairs.",
         )
+        try:
+            segments, info = model.transcribe(str(wav), **options)
+        except TypeError:
+            # Older faster-whisper without hallucination_silence_threshold: run without it.
+            options.pop("hallucination_silence_threshold", None)
+            segments, info = model.transcribe(str(wav), **options)
         lines = ["WEBVTT", ""]
         count = 0
+        last_text = ""
         for seg in segments:
-            text = re.sub(r"\s+", " ", (seg.text or "")).strip()
-            if not text:
+            if getattr(seg, "no_speech_prob", 0) > 0.6 and getattr(seg, "avg_logprob", 0) < -0.8:
                 continue
-            lines.append(f"{_fmt_vtt_ts(seg.start)} --> {_fmt_vtt_ts(seg.end)}")
-            lines.append(text)
-            lines.append("")
-            count += 1
+            # Short cues timed by their words (max two lines / 6 s), so each line is on screen while it is said.
+            for start, end, text in split_segment_into_cues(seg):
+                text = re.sub(r"\s+", " ", text).strip()
+                if not text or text.lower() in ("thank you.", "thanks for watching.", "please subscribe.") or text == last_text:
+                    continue
+                last_text = text
+                lines.append(f"{_fmt_vtt_ts(start)} --> {_fmt_vtt_ts(max(end, start + 0.4))}")
+                lines.append(text)
+                lines.append("")
+                count += 1
         if count == 0:
             log("Auto-captions: no speech detected.")
             return None
